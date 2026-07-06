@@ -11,6 +11,10 @@ node_modules
 dist
 dist-ssr
 *.local
+.env
+.env.local
+*.env
+*.env.local
 
 # Editor directories and files
 .vscode/*
@@ -24,3 +28,4 @@ dist-ssr
 *.sw?
 
 server/.env
+server/.env.local

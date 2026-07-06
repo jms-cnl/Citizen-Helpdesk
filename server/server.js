@@ -3,14 +3,179 @@ const complaints = [];
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
+const { createClient } = require("@supabase/supabase-js");
 require("dotenv").config();
 
 const app = express();
 
 const VERIFY_TOKEN = "citizenhelpdesk123";
+const PORT = process.env.PORT || 3001;
+const COMPLAINANT_TABLE = process.env.SUPABASE_COMPLAINANT_TABLE || "tb_complainant";
+const TICKET_TABLE = process.env.SUPABASE_TICKET_TABLE || "tb_ticket";
+
+const SMS_FORMAT =
+  "REPORT\n" +
+  "Name: Juan Dela Cruz\n" +
+  "Address: 123 JP Rizal St\n" +
+  "Barangay: Biga I\n" +
+  "Location: Blue house near store\n" +
+  "Issue: Loud videoke every night\n" +
+  "Anonymous: Yes";
+
+const supabase =
+  process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(
+        process.env.SUPABASE_URL,
+        process.env.SUPABASE_SERVICE_ROLE_KEY,
+        {
+          auth: {
+            persistSession: false,
+          },
+        }
+      )
+    : null;
 
 app.use(cors());
 app.use(express.json());
+
+function normalizePhoneNumber(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+
+  if (digits.startsWith("63") && digits.length === 12) {
+    return `0${digits.slice(2)}`;
+  }
+
+  return digits;
+}
+
+function splitFullName(fullName) {
+  const parts = String(fullName || "").trim().split(/\s+/).filter(Boolean);
+
+  if (parts.length === 0) {
+    return {
+      first_name: "",
+      last_name: "",
+    };
+  }
+
+  return {
+    first_name: parts[0],
+    last_name: parts.slice(1).join(" ") || "Unknown",
+  };
+}
+
+function parseLabeledMessage(message) {
+  const fields = {};
+
+  for (const line of String(message || "").split(/\r?\n/)) {
+    const match = line.match(/^\s*([a-z ]+)\s*:\s*(.+?)\s*$/i);
+    if (!match) continue;
+
+    const key = match[1].trim().toLowerCase().replace(/\s+/g, "_");
+    fields[key] = match[2].trim();
+  }
+
+  return fields;
+}
+
+function parseSmsComplaint({ sender, message }) {
+  const fields = parseLabeledMessage(message);
+  const name = fields.name || fields.full_name;
+  const issue = fields.issue || fields.complaint || fields.report;
+  const location = fields.location || fields.location_description;
+  const barangay = fields.barangay || fields.location_barangay;
+  const contactNumber = normalizePhoneNumber(fields.contact || fields.phone || sender);
+  const { first_name, last_name } = splitFullName(name);
+  const isAnonymous = /^(yes|y|true|oo)$/i.test(fields.anonymous || "yes");
+
+  const missing = [];
+  if (!first_name) missing.push("Name");
+  if (!fields.address) missing.push("Address");
+  if (!contactNumber) missing.push("Contact");
+  if (!barangay) missing.push("Barangay");
+  if (!location) missing.push("Location");
+  if (!issue) missing.push("Issue");
+
+  return {
+    missing,
+    complainant: {
+      first_name,
+      last_name,
+      address: fields.address || "",
+      contact_number: contactNumber,
+    },
+    ticket: {
+      issue_description: issue || "",
+      location_description: location || "",
+      location_barangay: barangay || "",
+      is_anonymous: isAnonymous,
+      status: "pending",
+    },
+  };
+}
+
+async function createTicketFromSms({ sender, message }) {
+  const parsed = parseSmsComplaint({ sender, message });
+
+  if (parsed.missing.length > 0) {
+    return {
+      stored: false,
+      invalidFormat: true,
+      missing: parsed.missing,
+      expectedFormat: SMS_FORMAT,
+    };
+  }
+
+  if (!supabase) {
+    return {
+      stored: false,
+      reason: "Supabase env is not configured.",
+    };
+  }
+
+  const { data: complainant, error: complainantError } = await supabase
+    .from(COMPLAINANT_TABLE)
+    .upsert(parsed.complainant, {
+      onConflict: "contact_number",
+    })
+    .select()
+    .single();
+
+  if (complainantError) {
+    throw complainantError;
+  }
+
+  const { data: ticket, error: ticketError } = await supabase
+    .from(TICKET_TABLE)
+    .insert({
+      ...parsed.ticket,
+      complainant_id: complainant.id,
+    })
+    .select()
+    .single();
+
+  if (ticketError) {
+    throw ticketError;
+  }
+
+  return {
+    stored: true,
+    complainant,
+    ticket,
+    referenceNumber: ticket.reference_number,
+  };
+}
+
+function addLocalComplaint({ source, sender, message, stored, error }) {
+  complaints.push({
+    source,
+    sender,
+    message,
+    stored,
+    error,
+    time: new Date().toLocaleTimeString(),
+  });
+}
 
 /* ===========================
    Gateway Status
@@ -83,12 +248,29 @@ app.post("/webhook", async (req, res) => {
           const senderId = event.sender.id;
           const messageText = event.message.text;
 
-          complaints.push({
+          const localComplaint = {
             source: "Messenger",
             sender: senderId,
             message: messageText,
-            time: new Date().toLocaleTimeString(),
-          });
+          };
+
+          try {
+            const result = await createTicketFromSms({
+              sender: senderId,
+              message: messageText,
+            });
+            addLocalComplaint({
+              ...localComplaint,
+              stored: result.stored,
+            });
+          } catch (err) {
+            console.error("Supabase insert failed:", err.message);
+            addLocalComplaint({
+              ...localComplaint,
+              stored: false,
+              error: err.message,
+            });
+          }
 
           console.log("==============================");
           console.log("Messenger Message");
@@ -102,7 +284,7 @@ app.post("/webhook", async (req, res) => {
               {
                 recipient: { id: senderId },
                 message: {
-                  text: "Thank you! Your complaint has been received by the Citizen Helpdesk.",
+              text: "Thank you! Your complaint has been received by the Citizen Helpdesk.",
                 },
               }
             );
@@ -123,14 +305,41 @@ app.post("/webhook", async (req, res) => {
    Receive SMS
 =========================== */
 
-app.post("/sms-webhook", (req, res) => {
+app.post("/sms-webhook", async (req, res) => {
   const { channel, sender, message } = req.body;
+  const source = channel || "SMS";
 
-  complaints.push({
-    source: channel || "SMS",
+  if (!sender || !message) {
+    return res.status(400).json({
+      success: false,
+      error: "sender and message are required.",
+    });
+  }
+
+  let persistence = {
+    stored: false,
+    reason: "Not attempted.",
+  };
+
+  try {
+    persistence = await createTicketFromSms({
+      sender,
+      message,
+    });
+  } catch (err) {
+    console.error("Supabase insert failed:", err.message);
+    persistence = {
+      stored: false,
+      error: err.message,
+    };
+  }
+
+  addLocalComplaint({
+    source,
     sender,
     message,
-    time: new Date().toLocaleTimeString(),
+    stored: persistence.stored,
+    error: persistence.error || persistence.reason,
   });
 
   console.log("==============================");
@@ -141,6 +350,12 @@ app.post("/sms-webhook", (req, res) => {
 
   res.json({
     success: true,
+    stored: persistence.stored,
+    referenceNumber: persistence.referenceNumber,
+    missing: persistence.missing,
+    expectedFormat: persistence.expectedFormat,
+    reason: persistence.reason,
+    error: persistence.error,
   });
 });
 
@@ -199,6 +414,14 @@ app.get("/complaints", (req, res) => {
   res.json(complaints);
 });
 
+app.get("/integration-status", (req, res) => {
+  res.json({
+    supabaseConfigured: Boolean(supabase),
+    complainantTable: COMPLAINANT_TABLE,
+    ticketTable: TICKET_TABLE,
+  });
+});
+
 /* ===========================
    Send SMS
 =========================== */
@@ -230,8 +453,11 @@ app.post("/send-sms", async (req, res) => {
    Start Server
 =========================== */
 
-const PORT = 3001;
-
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
+  console.log(
+    supabase
+      ? `Supabase persistence enabled: ${COMPLAINANT_TABLE}, ${TICKET_TABLE}`
+      : "Supabase persistence disabled: set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY"
+  );
 });
