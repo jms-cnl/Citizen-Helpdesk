@@ -8,6 +8,7 @@ Flow:
 
 ```text
 Phone SMS -> Flutter SMS Gateway -> Express backend -> Supabase -> Citizen/Admin apps
+                                   -> replyMessage -> Flutter sends SMS reply via SIM
 ```
 
 ## Required Backend Env
@@ -24,7 +25,6 @@ Required:
 PORT=3001
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
-SEMAPHORE_API_KEY=your_semaphore_key
 PAGE_ACCESS_TOKEN=your_facebook_page_token
 ```
 
@@ -137,6 +137,14 @@ Inside `<application>`, include:
 ```xml
 android:usesCleartextTraffic="true"
 ```
+
+For automatic replies, Android also needs:
+
+```xml
+<uses-permission android:name="android.permission.SEND_SMS"/>
+```
+
+Replies are sent by the gateway phone SIM/load promo, not Semaphore.
 
 ## Windows Firewall
 

@@ -1,8 +1,11 @@
 const complaints = [];
+const OUTBOUND_JOB_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
 
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
+const fs = require("fs");
+const path = require("path");
 const { createClient } = require("@supabase/supabase-js");
 require("dotenv").config();
 
@@ -12,6 +15,12 @@ const VERIFY_TOKEN = "citizenhelpdesk123";
 const PORT = process.env.PORT || 3001;
 const COMPLAINANT_TABLE = process.env.SUPABASE_COMPLAINANT_TABLE || "tb_complainant";
 const TICKET_TABLE = process.env.SUPABASE_TICKET_TABLE || "tb_ticket";
+const TICKET_VIEW = process.env.SUPABASE_TICKET_VIEW || "vw_ticket";
+const STATUS_WEBHOOK_SECRET = process.env.STATUS_WEBHOOK_SECRET || "";
+const GATEWAY_API_KEY = process.env.GATEWAY_API_KEY || "";
+const OUTBOUND_QUEUE_FILE =
+  process.env.OUTBOUND_QUEUE_FILE ||
+  path.join(__dirname, "data", "outbound-sms-queue.json");
 
 const SMS_FORMAT =
   "REPORT\n" +
@@ -38,6 +47,155 @@ const supabase =
 app.use(cors());
 app.use(express.json());
 
+function ensureQueueFile() {
+  const dir = path.dirname(OUTBOUND_QUEUE_FILE);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(OUTBOUND_QUEUE_FILE)) fs.writeFileSync(OUTBOUND_QUEUE_FILE, "[]");
+}
+
+function readOutboundQueue() {
+  ensureQueueFile();
+  return JSON.parse(fs.readFileSync(OUTBOUND_QUEUE_FILE, "utf8"));
+}
+
+function getEligibleJobs(queue, gatewayCode) {
+  return queue.filter(
+    (job) =>
+      (job.state === "pending" || job.state === "failed") &&
+      (!job.assignedGateway ||
+        job.assignedGateway === gatewayCode)
+  );
+}
+
+function writeOutboundQueue(queue) {
+  ensureQueueFile();
+  fs.writeFileSync(OUTBOUND_QUEUE_FILE, JSON.stringify(queue, null, 2));
+}
+
+function makeId(prefix = "sms") {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function requireSecret(req, res, secret, headerName) {
+  if (!secret) return true;
+  const received = req.get(headerName);
+  if (received === secret) return true;
+  res.status(401).json({ success: false, error: "Unauthorized." });
+  return false;
+}
+
+async function authenticateGateway(req) {
+  const apiKey = req.get("x-gateway-api-key");
+
+  if (!apiKey) {
+    return {
+      authenticated: false,
+      reason: "Missing gateway API key.",
+    };
+  }
+
+  // Backward compatibility
+  if (GATEWAY_API_KEY && apiKey === GATEWAY_API_KEY) {
+    console.log("[Gateway Auth] Legacy key");
+
+    return {
+      authenticated: true,
+      compatibilityMode: true,
+      gateway: {
+        gateway_code: "CitizenGateway01",
+      },
+    };
+  }
+
+  if (!supabase) {
+    return {
+      authenticated: false,
+      reason: "Supabase is not configured.",
+    };
+  }
+
+  const { data: credential, error } = await supabase
+    .from("tb_sms_gateway_credential")
+    .select(`
+      gateway_id,
+      credential_hash,
+      tb_sms_gateway (
+        gateway_code,
+        role,
+        is_enabled,
+        is_paused,
+        approval_state
+      )
+    `)
+    .eq("credential_hash", apiKey)
+    .eq("state", "active")
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+
+  if (!credential) {
+    return {
+      authenticated: false,
+      reason: "Invalid gateway API key.",
+    };
+  }
+
+  const gateway = credential.tb_sms_gateway;
+  console.log("[Gateway Auth] Code:", gateway.gateway_code);
+  console.log("[Gateway Auth] Enabled:", gateway.is_enabled);
+  console.log("[Gateway Auth] Approval:", gateway.approval_state);
+  console.log("[Gateway Auth] API Key:", apiKey);
+
+  if (!gateway?.is_enabled) {
+    return {
+      authenticated: false,
+      reason: "Gateway is disabled.",
+    };
+  }
+
+    return {
+    authenticated: true,
+    compatibilityMode: false,
+    gateway,
+  };
+
+  console.log(`[Gateway Auth] Database: ${gateway.gateway_code}`);
+
+  return {
+    authenticated: true,
+    compatibilityMode: false,
+    gateway,
+  };
+}
+
+function isMissingSmsSchemaError(error) {
+  const message = String(error?.message || "");
+  return (
+    error?.code === "PGRST205" ||
+    error?.code === "42P01" ||
+    message.includes("Could not find the table") ||
+    message.includes("does not exist") ||
+    message.includes("schema cache")
+  );
+}
+
+function toGatewayOperationalState(status) {
+  const normalized = String(status || "online").toLowerCase();
+  const allowedStates = new Set([
+    "online",
+    "offline",
+    "degraded",
+    "rate_limited",
+    "cooldown",
+    "paused",
+    "disabled",
+  ]);
+
+  return allowedStates.has(normalized) ? normalized : "online";
+}
+
 function normalizePhoneNumber(value) {
   const digits = String(value || "").replace(/\D/g, "");
 
@@ -62,6 +220,56 @@ function splitFullName(fullName) {
     first_name: parts[0],
     last_name: parts.slice(1).join(" ") || "Unknown",
   };
+}
+
+function isHelpMessage(message) {
+  return /^(help|format|template|paano|how)$/i.test(String(message || "").trim());
+}
+
+function buildFormatReply() {
+  return (
+    "Citizen Helpdesk SMS format:\n" +
+    "REPORT\n" +
+    "Name: Juan Dela Cruz\n" +
+    "Address: 123 JP Rizal St\n" +
+    "Barangay: Biga I\n" +
+    "Location: Blue house near store\n" +
+    "Issue: Loud videoke every night\n" +
+    "Anonymous: Yes"
+  );
+}
+
+function buildSuccessReply(referenceNumber) {
+  return `Your report was received. Reference number: ${referenceNumber}. Use this to track your report. Thank you.`;
+}
+
+function buildInvalidFormatReply(missing) {
+  return `Your report was not submitted. Missing: ${missing.join(", ")}. Reply HELP for the correct format.`;
+}
+
+function buildFailureReply() {
+  return "Your report could not be submitted right now. Please try again later or contact the helpdesk directly.";
+}
+
+function buildStatusReply({ status, referenceNumber, departmentName }) {
+  const ref = referenceNumber || "your complaint";
+
+  switch (status) {
+    case "pending":
+      return `Citizen Helpdesk: Your complaint ${ref} has been received and is currently pending review.`;
+    case "forwarded":
+      return departmentName
+        ? `Citizen Helpdesk: Your complaint ${ref} has been forwarded to ${departmentName}.`
+        : `Citizen Helpdesk: Your complaint ${ref} has been forwarded to the appropriate department.`;
+    case "accepted":
+      return `Citizen Helpdesk: Your complaint ${ref} has been accepted by the assigned department and is now being processed.`;
+    case "bounced":
+      return `Citizen Helpdesk: Your complaint ${ref} has been returned for reassignment or further review.`;
+    case "resolved":
+      return `Citizen Helpdesk: Your complaint ${ref} has been marked as resolved.`;
+    default:
+      return `Citizen Helpdesk: Your complaint ${ref} status was updated to ${status}.`;
+  }
 }
 
 function parseLabeledMessage(message) {
@@ -109,7 +317,6 @@ function parseSmsComplaint({ sender, message }) {
       location_description: location || "",
       location_barangay: barangay || "",
       is_anonymous: isAnonymous,
-      status: "pending",
     },
   };
 }
@@ -133,37 +340,92 @@ async function createTicketFromSms({ sender, message }) {
     };
   }
 
-  const { data: complainant, error: complainantError } = await supabase
-    .from(COMPLAINANT_TABLE)
-    .upsert(parsed.complainant, {
-      onConflict: "contact_number",
-    })
-    .select()
-    .single();
+  const payload = {
+    ...parsed.complainant,
+    ...parsed.ticket,
+    type_id: 15,
+  };
 
-  if (complainantError) {
-    throw complainantError;
+  const { data, error } = await supabase.rpc("submit_new_complaint", {
+    payload,
+  });
+
+  if (error) {
+    throw error;
   }
 
-  const { data: ticket, error: ticketError } = await supabase
-    .from(TICKET_TABLE)
-    .insert({
-      ...parsed.ticket,
-      complainant_id: complainant.id,
-    })
-    .select()
-    .single();
-
-  if (ticketError) {
-    throw ticketError;
-  }
+  const rpcResult = Array.isArray(data) ? data[0] : data;
 
   return {
     stored: true,
-    complainant,
-    ticket,
-    referenceNumber: ticket.reference_number,
+    result: rpcResult,
+    ticketId: rpcResult?.id,
+    referenceNumber: rpcResult?.reference_number,
   };
+}
+
+async function getTicketForNotification(ticketId) {
+  if (!supabase) throw new Error("Supabase env is not configured.");
+
+  const { data: ticket, error: ticketError } = await supabase
+    .from(TICKET_VIEW)
+    .select("id, reference_number, status, complainant_id, department_name")
+    .eq("id", ticketId)
+    .maybeSingle();
+
+  if (ticketError) throw ticketError;
+  if (!ticket) return null;
+
+  const { data: complainant, error: complainantError } = await supabase
+    .from(COMPLAINANT_TABLE)
+    .select("contact_number")
+    .eq("id", ticket.complainant_id)
+    .maybeSingle();
+
+  if (complainantError) throw complainantError;
+
+  return {
+    ...ticket,
+    complainant_contact_number: complainant?.contact_number || null,
+  };
+}
+
+function createOutboundSmsJob({
+  ticketId,
+  referenceNumber,
+  phone,
+  message,
+  status,
+  eventKey,
+}) {
+  const queue = readOutboundQueue();
+  const existing = queue.find((job) => job.eventKey === eventKey);
+
+  if (existing) {
+    return { created: false, job: existing };
+  }
+
+  const job = {
+    id: makeId("outbound"),
+    eventKey,
+    ticketId,
+    referenceNumber,
+    phone,
+    message,
+    status,
+    state: "pending",
+    attempts: 0,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    assignedGateway: null,
+    assignedAt: null,
+  };
+
+  queue.push(job);
+  console.log("[Latency] Outbound job created");
+  writeOutboundQueue(queue);
+
+  return { created: true, job };
 }
 
 function addLocalComplaint({ source, sender, message, stored, error }) {
@@ -195,6 +457,72 @@ const gatewayStatus = {
   failedUploads: 0,
   lastSmsReceived: "",
 };
+
+async function persistGatewayHeartbeat({
+  gatewayId,
+  status,
+  queueCount,
+  smsReceived,
+  successfulUploads,
+  failedUploads,
+  lastSmsReceived,
+}) {
+  if (!supabase) {
+    return {
+      persisted: false,
+      reason: "Supabase env is not configured.",
+    };
+  }
+
+  const gatewayCode = gatewayId || gatewayStatus.id || "CitizenGateway01";
+  const operationalState = toGatewayOperationalState(status);
+  const now = new Date().toISOString();
+  const metadata = {
+    smsReceived: smsReceived ?? 0,
+    successfulUploads: successfulUploads ?? 0,
+    failedUploads: failedUploads ?? 0,
+    lastSmsReceived: lastSmsReceived ?? "",
+    compatibilityMode: true,
+  };
+
+  const { data: gateway, error: gatewayError } = await supabase
+    .from("tb_sms_gateway")
+    .upsert(
+      {
+        gateway_code: gatewayCode,
+        display_name:
+          gatewayCode === "CitizenGateway01" ? "Citizen Gateway 01" : gatewayCode,
+        operational_state: operationalState,
+        last_heartbeat_at: now,
+        local_queue_count: queueCount ?? 0,
+        metadata,
+      },
+      {
+        onConflict: "gateway_code",
+      }
+    )
+    .select("id")
+    .single();
+
+  if (gatewayError) throw gatewayError;
+
+  const { error: heartbeatError } = await supabase
+    .from("tb_sms_gateway_heartbeat")
+    .insert({
+      gateway_id: gateway.id,
+      gateway_code: gatewayCode,
+      reported_state: operationalState,
+      local_queue_count: queueCount ?? 0,
+      metadata,
+    });
+
+  if (heartbeatError) throw heartbeatError;
+
+  return {
+    persisted: true,
+    gatewayId: gateway.id,
+  };
+}
 
 setInterval(() => {
   if (!gatewayStatus.lastHeartbeat) return;
@@ -306,6 +634,24 @@ app.post("/webhook", async (req, res) => {
 =========================== */
 
 app.post("/sms-webhook", async (req, res) => {
+  const auth = await authenticateGateway(req);
+
+  if (
+    !auth.gateway.is_enabled ||
+    auth.gateway.approval_state !== "approved"
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: "Gateway is not approved.",
+    });
+  }
+
+  if (!auth.authenticated) {
+    return res.status(401).json({
+      success: false,
+      error: auth.reason,
+    });
+  }
   const { channel, sender, message } = req.body;
   const source = channel || "SMS";
 
@@ -316,22 +662,52 @@ app.post("/sms-webhook", async (req, res) => {
     });
   }
 
+  const start = Date.now();
+  console.log("[Latency] SMS received");
+
   let persistence = {
     stored: false,
     reason: "Not attempted.",
   };
+  let replyMessage = null;
+  let replyType = "none";
+
+  if (isHelpMessage(message)) {
+    return res.json({
+      success: true,
+      stored: false,
+      inquiry: true,
+      replyType: "format",
+      replyMessage: buildFormatReply(),
+    });
+  }
 
   try {
     persistence = await createTicketFromSms({
       sender,
       message,
     });
+
+    console.log(`[Latency] Complaint persisted (+${Date.now() - start} ms)`);
+    console.log("[SMS Persistence]", persistence);
   } catch (err) {
     console.error("Supabase insert failed:", err.message);
+    console.error("[SMS Persistence Error]", err);
     persistence = {
       stored: false,
       error: err.message,
     };
+  }
+
+  if (persistence.stored) {
+    replyType = "success";
+    replyMessage = buildSuccessReply(persistence.referenceNumber);
+  } else if (persistence.invalidFormat) {
+    replyType = "invalid_format";
+    replyMessage = buildInvalidFormatReply(persistence.missing || []);
+  } else {
+    replyType = "failure";
+    replyMessage = buildFailureReply();
   }
 
   addLocalComplaint({
@@ -356,6 +732,8 @@ app.post("/sms-webhook", async (req, res) => {
     expectedFormat: persistence.expectedFormat,
     reason: persistence.reason,
     error: persistence.error,
+    replyType,
+    replyMessage,
   });
 });
 
@@ -363,7 +741,19 @@ app.post("/sms-webhook", async (req, res) => {
    Heartbeat
 =========================== */
 
-app.post("/heartbeat", (req, res) => {
+app.post("/heartbeat", async (req, res) => {
+  const auth = await authenticateGateway(req);
+
+  if (!auth.authenticated) {
+    return res.status(401).json({
+      success: false,
+      error: auth.reason,
+    });
+  }
+
+  // Heartbeat is always allowed for authenticated gateways.
+  // Approval/enabled state is returned to the gateway so it can
+  // pause/resume itself automatically.
 
   const {
     gatewayId,
@@ -388,14 +778,56 @@ app.post("/heartbeat", (req, res) => {
   gatewayStatus.failedUploads = failedUploads ?? 0;
   gatewayStatus.lastSmsReceived = lastSmsReceived ?? "";
 
-  console.log(
-    `[Heartbeat] ${gatewayStatus.lastHeartbeat}`
-  );
+  console.log(`[Heartbeat] ${gatewayStatus.lastHeartbeat}`);
+
+  let persistence = {
+    persisted: false,
+    reason: "Not attempted.",
+  };
+
+  try {
+    persistence = await persistGatewayHeartbeat({
+      gatewayId,
+      status,
+      queueCount,
+      smsReceived,
+      successfulUploads,
+      failedUploads,
+      lastSmsReceived,
+    });
+  } catch (err) {
+    persistence = {
+      persisted: false,
+      reason: isMissingSmsSchemaError(err)
+        ? "SMS gateway tables are not available yet."
+        : err.message,
+    };
+
+    console.warn("[Heartbeat persistence]", persistence.reason);
+  }
 
   res.json({
     success: true,
+    persistence,
+    gateway: auth.gateway,
   });
 
+});
+
+app.get("/gateway-state", async (req, res) => {
+  const auth = await authenticateGateway(req);
+
+  if (!auth.authenticated) {
+    return res.status(401).json({
+      success: false,
+      error: auth.reason,
+    });
+  }
+
+  return res.json({
+    success: true,
+    gateway: auth.gateway,
+  });
 });
 
 /* ===========================
@@ -404,6 +836,299 @@ app.post("/heartbeat", (req, res) => {
 
 app.get("/gateway-status", (req, res) => {
   res.json(gatewayStatus);
+});
+
+/* ===========================
+   SMS Gateway Management
+=========================== */
+
+app.get("/sms-gateways", async (req, res) => {
+  if (!supabase) {
+    return res.json({
+      success: true,
+      setupRequired: true,
+      reason: "Supabase env is not configured.",
+      gateways: [],
+      globalSettings: null,
+    });
+
+  }
+
+  try {
+    const [
+      { data: gateways, error: gatewaysError },
+      { data: globalSettings, error: globalSettingsError },
+      { data: gatewaySettings, error: gatewaySettingsError },
+    ] = await Promise.all([
+      supabase
+        .from("tb_sms_gateway")
+        .select("*")
+        .order("created_at", { ascending: true }),
+
+      supabase
+        .from("tb_sms_global_setting")
+        .select("*")
+        .maybeSingle(),
+
+      supabase
+        .from("tb_sms_gateway_setting")
+        .select("*"),
+    ]);
+
+    const firstError =
+      gatewaysError || globalSettingsError || gatewaySettingsError;
+
+    if (firstError) {
+      if (isMissingSmsSchemaError(firstError)) {
+        return res.json({
+          success: true,
+          setupRequired: true,
+          reason: "SMS gateway tables are not available yet.",
+          gateways: [],
+          globalSettings: null,
+        });
+      }
+
+      throw firstError;
+    }
+
+    const settingsByGatewayId = new Map(
+      (gatewaySettings || []).map((setting) => [
+        String(setting.gateway_id),
+        setting,
+      ])
+    );
+
+    const managedGateways = (gateways || []).map((gateway) => ({
+      ...gateway,
+      settings:
+        settingsByGatewayId.get(String(gateway.id)) || null,
+    }));
+
+    return res.json({
+      success: true,
+      setupRequired: false,
+      gateways: managedGateways,
+      globalSettings: globalSettings || null,
+    });
+  } catch (err) {
+    console.error(
+      "SMS gateway management read failed:",
+      err.message
+    );
+
+    return res.status(500).json({
+      success: false,
+      setupRequired: false,
+      error: err.message,
+      gateways: [],
+      globalSettings: null,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/approve", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        approval_state: "approved",
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    res.json({
+      success: true,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/reject", async (req, res) => {
+  console.log("[Gateway] Reject route hit");
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        approval_state: "rejected",
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/enable", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        is_enabled: true,
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/disable", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        is_enabled: false,
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/pause", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        is_paused: true,
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/resume", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({
+        is_paused: false,
+      })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-gateways/:id/role", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { role } = req.body;
+
+    const { error } = await supabase
+      .from("tb_sms_gateway")
+      .update({ role })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
 });
 
 /* ===========================
@@ -419,6 +1144,218 @@ app.get("/integration-status", (req, res) => {
     supabaseConfigured: Boolean(supabase),
     complainantTable: COMPLAINANT_TABLE,
     ticketTable: TICKET_TABLE,
+    ticketView: TICKET_VIEW,
+    outboundQueueSize: readOutboundQueue().filter(
+      (job) => job.state === "pending" || job.state === "failed"
+    ).length,
+  });
+});
+
+/* ===========================
+   Ticket Status Notifications
+=========================== */
+
+app.post("/ticket-status-webhook", async (req, res) => {
+  console.log("[Status Webhook]", JSON.stringify(req.body, null, 2));
+  if (!requireSecret(req, res, STATUS_WEBHOOK_SECRET, "x-status-webhook-secret")) {
+    return;
+  }
+
+  try {
+    const payload = req.body?.record ? req.body : { record: req.body };
+    const record = payload.record || {};
+    const oldRecord = payload.old_record || payload.oldRecord || {};
+    const ticketId = record.id || payload.ticket_id || payload.ticketId;
+    const newStatus = record.status || payload.new_status || payload.newStatus;
+    const oldStatus = oldRecord.status || payload.old_status || payload.oldStatus;
+
+    if (!ticketId || !newStatus) {
+      return res.status(400).json({
+        success: false,
+        error: "ticket id and new status are required.",
+      });
+    }
+
+    if (oldStatus && oldStatus === newStatus) {
+      return res.json({
+        success: true,
+        ignored: true,
+        reason: "Status did not change.",
+      });
+    }
+
+    const ticket = await getTicketForNotification(ticketId);
+
+    if (!ticket?.complainant_contact_number) {
+      return res.json({
+        success: true,
+        queued: false,
+        reason: "No complainant contact number found.",
+      });
+    }
+
+    const eventKey =
+      payload.event_id ||
+      payload.eventId ||
+      `${ticketId}:${oldStatus || "unknown"}:${newStatus}`;
+    const message = buildStatusReply({
+      status: newStatus,
+      referenceNumber: ticket.reference_number,
+      departmentName: ticket.department_name,
+    });
+
+    const { created, job } = createOutboundSmsJob({
+      ticketId,
+      referenceNumber: ticket.reference_number,
+      phone: ticket.complainant_contact_number,
+      message,
+      status: newStatus,
+      eventKey,
+    });
+
+    res.json({
+      success: true,
+      queued: created,
+      duplicate: !created,
+      jobId: job.id,
+    });
+  } catch (err) {
+    console.error("Status webhook failed:", err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.get("/outbound-sms/next", async (req, res) => {
+  console.log("[Outbound Poll]", new Date().toISOString());
+
+  const auth = await authenticateGateway(req);
+  const gateway = auth.gateway;
+
+  if (
+    !gateway.is_enabled ||
+    gateway.approval_state !== "approved" ||
+    gateway.is_paused
+  ) {
+    return res.json({
+      success: true,
+      job: null,
+    });
+  }
+
+  if (!auth.authenticated) {
+    return res.status(401).json({
+      success: false,
+      error: auth.reason,
+    });
+  }
+
+  console.log("[Gateway Role]", gateway.role);
+  console.log("[Gateway Enabled]", gateway.is_enabled);
+  console.log("[Gateway Paused]", gateway.is_paused);
+  console.log("[Gateway Approval]", gateway.approval_state);
+
+  const queue = readOutboundQueue();
+  const now = new Date().toISOString();
+  for (const job of queue) {
+    if (
+      job.state === "processing" &&
+      job.assignedAt &&
+      Date.now() - new Date(job.assignedAt).getTime() >
+        OUTBOUND_JOB_TIMEOUT_MS
+    ) {
+      job.state = "failed";
+      job.assignedGateway = null;
+      job.assignedAt = null;
+    }
+  }
+  writeOutboundQueue(queue);
+
+  const canSend =
+  gateway.role === "hybrid" ||
+  gateway.role === "outgoing_only";
+
+  if (!canSend) {
+    return res.json({
+      success: true,
+      job: null,
+    });
+  }
+
+  const eligibleJobs = getEligibleJobs(
+    queue,
+    gateway.gateway_code
+  );
+
+  const index =
+  eligibleJobs.length > 0
+    ? queue.findIndex((job) => job.id === eligibleJobs[0].id)
+    : -1;
+
+  if (index === -1) {
+  console.log("[Outbound Job] None");
+
+  return res.json({
+      success: true,
+      job: null,
+    });
+  }
+
+  queue[index].state = "processing";
+  queue[index].assignedGateway = gateway.gateway_code;
+  queue[index].assignedAt = now;
+  queue[index].attempts = (queue[index].attempts || 0) + 1;
+  queue[index].updatedAt = now;
+
+  console.log(
+    `[Latency] Job claimed (+${Date.now() - new Date(queue[index].createdAt).getTime()} ms)`
+  );
+  console.log("[Outbound Job]", queue[index]);
+
+  writeOutboundQueue(queue);
+
+  res.json({
+    success: true,
+    job: queue[index],
+  });
+});
+
+app.post("/outbound-sms/:id/result", async (req, res) => {
+  const auth = await authenticateGateway(req);
+
+  if (!auth.authenticated) {
+    return res.status(401).json({
+      success: false,
+      error: auth.reason,
+    });
+  }
+
+  const queue = readOutboundQueue();
+  const index = queue.findIndex((job) => job.id === req.params.id);
+
+  if (index === -1) {
+    return res.status(404).json({
+      success: false,
+      error: "Outbound SMS job not found.",
+    });
+  }
+
+  const sent = req.body?.sent === true;
+  queue[index].state = sent ? "sent" : "failed";
+  queue[index].error = sent ? null : req.body?.error || "Unknown send failure.";
+  queue[index].sentAt = sent ? new Date().toISOString() : queue[index].sentAt;
+  queue[index].updatedAt = new Date().toISOString();
+
+  console.log(
+    `[Latency] Total (+${Date.now() - new Date(queue[index].createdAt).getTime()} ms)`
+  );
+  writeOutboundQueue(queue);
+
+  res.json({
+    success: true,
+    job: queue[index],
   });
 });
 
