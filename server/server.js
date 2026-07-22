@@ -1,5 +1,11 @@
+const { inferTags } = require("./keywordMatcher");
+const { TAG_TO_TYPE } = require("./tagTypeMap");
+
+const { determineDepartment } = require("./department_routing");
+
 const complaints = [];
 const OUTBOUND_JOB_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
+const crypto = require("crypto");
 
 const express = require("express");
 const cors = require("cors");
@@ -16,7 +22,7 @@ const PORT = process.env.PORT || 3001;
 const COMPLAINANT_TABLE = process.env.SUPABASE_COMPLAINANT_TABLE || "tb_complainant";
 const TICKET_TABLE = process.env.SUPABASE_TICKET_TABLE || "tb_ticket";
 const TICKET_VIEW = process.env.SUPABASE_TICKET_VIEW || "vw_ticket";
-const STATUS_WEBHOOK_SECRET = process.env.STATUS_WEBHOOK_SECRET || "";
+const STATUS_WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
 const GATEWAY_API_KEY = process.env.GATEWAY_API_KEY || "";
 const OUTBOUND_QUEUE_FILE =
   process.env.OUTBOUND_QUEUE_FILE ||
@@ -143,6 +149,7 @@ async function authenticateGateway(req) {
   }
 
   const gateway = credential.tb_sms_gateway;
+
   console.log("[Gateway Auth] Code:", gateway.gateway_code);
   console.log("[Gateway Auth] Enabled:", gateway.is_enabled);
   console.log("[Gateway Auth] Approval:", gateway.approval_state);
@@ -154,14 +161,6 @@ async function authenticateGateway(req) {
       reason: "Gateway is disabled.",
     };
   }
-
-    return {
-    authenticated: true,
-    compatibilityMode: false,
-    gateway,
-  };
-
-  console.log(`[Gateway Auth] Database: ${gateway.gateway_code}`);
 
   return {
     authenticated: true,
@@ -257,19 +256,49 @@ function buildStatusReply({ status, referenceNumber, departmentName }) {
   switch (status) {
     case "pending":
       return `Citizen Helpdesk: Your complaint ${ref} has been received and is currently pending review.`;
+
     case "forwarded":
       return departmentName
         ? `Citizen Helpdesk: Your complaint ${ref} has been forwarded to ${departmentName}.`
         : `Citizen Helpdesk: Your complaint ${ref} has been forwarded to the appropriate department.`;
+
     case "accepted":
       return `Citizen Helpdesk: Your complaint ${ref} has been accepted by the assigned department and is now being processed.`;
+
     case "bounced":
       return `Citizen Helpdesk: Your complaint ${ref} has been returned for reassignment or further review.`;
+
+    case "confirmation":
+      return (
+        `Citizen Helpdesk\n\n` +
+        `A resolution has been proposed for complaint ${ref}.\n\n` +
+        `Please visit the Citizen Helpdesk portal to review the proposed resolution.\n\n` +
+        `Reference Number: ${ref}\n\n` +
+        `Portal: http://192.168.100.19:3002/home`
+      );
+
+    case "reopened":
+      return `Citizen Helpdesk: Your complaint ${ref} has been reopened. Please review the latest update in the Citizen Helpdesk portal.`;
+
     case "resolved":
       return `Citizen Helpdesk: Your complaint ${ref} has been marked as resolved.`;
+
     default:
       return `Citizen Helpdesk: Your complaint ${ref} status was updated to ${status}.`;
   }
+}
+
+function buildActivityReply({
+  referenceNumber,
+  description,
+}) {
+  const ref = referenceNumber || "your complaint";
+
+  return (
+    `Citizen Helpdesk\n\n` +
+    `Update for complaint ${ref}\n\n` +
+    `${description}`
+  );
 }
 
 function parseLabeledMessage(message) {
@@ -339,14 +368,64 @@ async function createTicketFromSms({ sender, message }) {
       reason: "Supabase env is not configured.",
     };
   }
+  const normalizedSender = normalizePhoneNumber(sender);
+
+  const { data: blacklisted } = await supabase
+    .from("tb_sms_blacklist")
+    .select("id")
+    .eq("phone_number", normalizedSender)
+    .eq("is_active", true)
+    .maybeSingle();
+
+  if (blacklisted) {
+    return {
+      stored: false,
+      reason: "This phone number is blocked from submitting reports.",
+      blacklisted: true,
+    };
+  }
+  console.log("[Blacklist] Checking:", normalizedSender);
+  console.log("[Blacklist] Result:", blacklisted);
+
+  const tagIds = inferTags(parsed.ticket.issue_description);
+  const typeId = TAG_TO_TYPE[tagIds[0]] ?? 15;
+
+  console.log({
+    tagIds,
+    typeId,
+  });
+
+  const routing = await determineDepartment(
+    supabase,
+    typeId,
+    parsed.ticket.issue_description
+  );
 
   const payload = {
     ...parsed.complainant,
     ...parsed.ticket,
-    type_id: 15,
+
+    type_id: typeId,
+    department_id: routing.winningDept,
+    tag_ids: tagIds,
+
+    status: routing.winningDept ? "forwarded" : "pending",
+    routing_score: routing.highestScore,
+    routing_confidence: Number(routing.confidence),
   };
 
-  const { data, error } = await supabase.rpc("submit_new_complaint", {
+  console.log("=== ROUTING DEBUG ===");
+  console.log({
+    tagIds: routing.tagIds,
+    winningDept: routing.winningDept,
+    highestScore: routing.highestScore,
+    confidence: routing.confidence,
+  });
+  console.log(payload);
+
+  console.log("Payload type_id:", payload.type_id);
+
+  const { data, error } = await supabase.rpc("complaint_create", {
     payload,
   });
 
@@ -466,6 +545,17 @@ async function persistGatewayHeartbeat({
   successfulUploads,
   failedUploads,
   lastSmsReceived,
+  device,
+  androidVersion,
+  sdkInt,
+  batteryLevel,
+  isCharging,
+  internetConnected,
+  networkType,
+  simProvider,
+  signalStrength,
+  appVersion,
+  uptimeSeconds,
 }) {
   if (!supabase) {
     return {
@@ -482,20 +572,39 @@ async function persistGatewayHeartbeat({
     successfulUploads: successfulUploads ?? 0,
     failedUploads: failedUploads ?? 0,
     lastSmsReceived: lastSmsReceived ?? "",
+
+    device: device ?? "",
+    androidVersion: androidVersion ?? "",
+    sdkInt: sdkInt ?? null,
+    batteryLevel: batteryLevel ?? null,
+    isCharging: isCharging ?? null,
+    internetConnected: internetConnected ?? null,
+    networkType: networkType ?? null,
+    simProvider: simProvider ?? null,
+    signalStrength: signalStrength ?? null,
+    appVersion: appVersion ?? null,
+    uptimeSeconds: uptimeSeconds ?? null,
     compatibilityMode: true,
   };
 
+  console.log(metadata);
   const { data: gateway, error: gatewayError } = await supabase
     .from("tb_sms_gateway")
     .upsert(
       {
         gateway_code: gatewayCode,
         display_name:
-          gatewayCode === "CitizenGateway01" ? "Citizen Gateway 01" : gatewayCode,
+          gatewayCode === "CitizenGateway01"
+            ? "Citizen Gateway 01"
+            : gatewayCode,
         operational_state: operationalState,
         last_heartbeat_at: now,
         local_queue_count: queueCount ?? 0,
+        device_model: device ?? null,
+        battery_level: batteryLevel ?? null,
+        is_charging: isCharging ?? null,
         metadata,
+        internet_available: internetConnected ?? null,
       },
       {
         onConflict: "gateway_code",
@@ -505,6 +614,26 @@ async function persistGatewayHeartbeat({
     .single();
 
   if (gatewayError) throw gatewayError;
+
+  const { data: existingCredential } = await supabase
+    .from("tb_sms_gateway_credential")
+    .select("gateway_id")
+    .eq("gateway_id", gateway.id)
+    .maybeSingle();
+
+  if (!existingCredential) {
+    const { error: credentialError } = await supabase
+    .from("tb_sms_gateway_credential")
+    .insert({
+      gateway_id: gateway.id,
+      credential_hash: crypto.randomUUID(),
+      state: "active",
+    });
+
+  if (credentialError) throw credentialError;
+  }
+
+  
 
   const { error: heartbeatError } = await supabase
     .from("tb_sms_gateway_heartbeat")
@@ -541,6 +670,79 @@ setInterval(() => {
 
 app.get("/", (req, res) => {
   res.send("Messenger Backend is running!");
+});
+
+/* ===========================
+   Backend Registration
+=========================== */
+
+app.post("/sms-gateways/register", async (req, res) => {
+  try {
+    const { gatewayCode } = req.body;
+
+    if (!gatewayCode) {
+      return res.status(400).json({
+        error: "gatewayCode is required",
+      });
+    }
+
+    let { data: gateway, error } = await supabase
+      .from("tb_sms_gateway")
+      .select("*")
+      .eq("gateway_code", gatewayCode)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (!gateway) {
+      const { data, error: insertError } = await supabase
+        .from("tb_sms_gateway")
+        .insert({
+          gateway_code: gatewayCode,
+        })
+        .select()
+        .single();
+
+      if (insertError) throw insertError;
+
+      gateway = data;
+    }
+
+    let { data: credential, error: credentialError } = await supabase
+      .from("tb_sms_gateway_credential")
+      .select("*")
+      .eq("gateway_id", gateway.id)
+      .maybeSingle();
+
+    if (credentialError) throw credentialError;
+
+    if (!credential) {
+      const apiKey = crypto.randomUUID();
+
+      const { data, error: insertCredentialError } = await supabase
+        .from("tb_sms_gateway_credential")
+        .insert({
+          gateway_id: gateway.id,
+          credential_hash: apiKey,
+          state: "active",
+        })
+        .select()
+        .single();
+
+      if (insertCredentialError) throw insertCredentialError;
+
+      credential = data;
+    }
+
+    res.json({
+      apiKey: credential.credential_hash,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Registration failed",
+    });
+  }
 });
 
 /* ===========================
@@ -763,6 +965,17 @@ app.post("/heartbeat", async (req, res) => {
     successfulUploads,
     failedUploads,
     lastSmsReceived,
+    device,
+    androidVersion,
+    sdkInt,
+    batteryLevel,
+    isCharging,
+    internetConnected,
+    networkType,
+    simProvider,
+    signalStrength,
+    appVersion,
+    uptimeSeconds,
   } = req.body;
 
   gatewayStatus.id = gatewayId || gatewayStatus.id;
@@ -779,6 +992,7 @@ app.post("/heartbeat", async (req, res) => {
   gatewayStatus.lastSmsReceived = lastSmsReceived ?? "";
 
   console.log(`[Heartbeat] ${gatewayStatus.lastHeartbeat}`);
+  console.log(req.body);
 
   let persistence = {
     persisted: false,
@@ -794,6 +1008,17 @@ app.post("/heartbeat", async (req, res) => {
       successfulUploads,
       failedUploads,
       lastSmsReceived,
+      device,
+      androidVersion,
+      sdkInt,
+      batteryLevel,
+      isCharging,
+      internetConnected,
+      networkType,
+      simProvider,
+      signalStrength,
+      appVersion,
+      uptimeSeconds,
     });
   } catch (err) {
     persistence = {
@@ -803,6 +1028,7 @@ app.post("/heartbeat", async (req, res) => {
         : err.message,
     };
 
+    console.error(err);
     console.warn("[Heartbeat persistence]", persistence.reason);
   }
 
@@ -1131,6 +1357,136 @@ app.post("/sms-gateways/:id/role", async (req, res) => {
   }
 });
 
+app.get("/sms-blacklist", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from("tb_sms_blacklist")
+      .select("*")
+      .order("created_at", {
+        ascending: false,
+      });
+
+    if (error) throw error;
+
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/sms-blacklist", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { phone_number, reason } = req.body;
+
+    if (!phone_number) {
+      return res.status(400).json({
+        success: false,
+        error: "phone_number is required.",
+      });
+    }
+
+    const { data, error } = await supabase
+      .from("tb_sms_blacklist")
+      .insert({
+        phone_number: normalizePhoneNumber(phone_number),
+        reason: reason || null,
+        is_active: true,
+      })
+      .select()
+      .single();
+
+    if (error) throw error;
+
+    res.json({
+      success: true,
+      blacklist: data,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.patch("/sms-blacklist/:id", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { is_active } = req.body;
+
+    const { data, error } = await supabase
+      .from("tb_sms_blacklist")
+      .update({
+        is_active,
+      })
+      .eq("id", req.params.id)
+      .select()
+      .single();
+
+    if (error) throw error;
+
+    res.json({
+      success: true,
+      blacklist: data,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.delete("/sms-blacklist/:id", async (req, res) => {
+  if (!supabase) {
+    return res.status(500).json({
+      success: false,
+      error: "Supabase is not configured.",
+    });
+  }
+
+  try {
+    const { error } = await supabase
+      .from("tb_sms_blacklist")
+      .delete()
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+
+    res.json({
+      success: true,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
 /* ===========================
    Complaints
 =========================== */
@@ -1221,6 +1577,87 @@ app.post("/ticket-status-webhook", async (req, res) => {
     });
   } catch (err) {
     console.error("Status webhook failed:", err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/ticket-activity-webhook", async (req, res) => {
+  console.log(
+    "[Activity Webhook]",
+    JSON.stringify(req.body, null, 2)
+  );
+
+  if (
+    !requireSecret(
+      req,
+      res,
+      STATUS_WEBHOOK_SECRET,
+      "x-status-webhook-secret"
+    )
+  ) {
+    return;
+  }
+
+  try {
+    const payload = req.body?.record
+      ? req.body
+      : { record: req.body };
+
+    const record = payload.record || {};
+
+    if (!record.ticket_id) {
+      return res.status(400).json({
+        success: false,
+        error: "ticket_id is required.",
+      });
+    }
+
+    if (!record.is_public) {
+      return res.json({
+        success: true,
+        ignored: true,
+        reason: "Internal activity.",
+      });
+    }
+
+    const ticket = await getTicketForNotification(
+      record.ticket_id
+    );
+
+    if (!ticket?.complainant_contact_number) {
+      return res.json({
+        success: true,
+        queued: false,
+        reason: "No complainant contact number found.",
+      });
+    }
+
+    const eventKey =
+      payload.event_id ||
+      payload.eventId ||
+      `activity:${record.id}`;
+
+    return res.json({
+      success: true,
+      queued: false,
+      reason: "Activity SMS disabled.",
+    });
+
+    res.json({
+      success: true,
+      queued: created,
+      duplicate: !created,
+      jobId: job.id,
+    });
+  } catch (err) {
+    console.error(
+      "Activity webhook failed:",
+      err.message
+    );
+
     res.status(500).json({
       success: false,
       error: err.message,
@@ -1359,9 +1796,143 @@ app.post("/outbound-sms/:id/result", async (req, res) => {
   });
 });
 
+
+app.post("/request-resolution-otp", async (req, res) => {
+  try {
+    const { ticketId } = req.body;
+
+    if (!ticketId) {
+      return res.status(400).json({
+        success: false,
+        error: "ticketId is required.",
+      });
+    }
+
+    const { data: ticket, error: ticketError } = await supabase
+      .from(TICKET_VIEW)
+      .select("complainant_id, complainant_contact_number")
+      .eq("id", ticketId)
+      .single();
+
+    if (ticketError) throw ticketError;
+
+    if (!ticket?.complainant_contact_number) {
+      return res.status(404).json({
+        success: false,
+        error: "Complainant contact number not found.",
+      });
+    }
+
+    const { data: otpData, error: otpError } = await supabase.rpc(
+      "otp_create",
+      {
+        payload: {
+          contact_number: ticket.complainant_contact_number,
+        },
+      }
+    );
+
+    if (otpError) throw otpError;
+
+    const otp = Array.isArray(otpData) ? otpData[0] : otpData;
+
+    await axios.post(`http://localhost:${PORT}/send-otp`, {
+      phone: ticket.complainant_contact_number,
+      otp: otp.otp_code,
+    });
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    console.error(err);
+
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
+app.post("/verify-resolution-otp", async (req, res) => {
+  try {
+    const { ticketId, otp } = req.body;
+
+    if (!ticketId || !otp) {
+      return res.status(400).json({
+        success: false,
+        error: "ticketId and otp are required.",
+      });
+    }
+
+    const { data: ticket, error: ticketError } = await supabase
+      .from(TICKET_VIEW)
+      .select("complainant_contact_number")
+      .eq("id", ticketId)
+      .single();
+
+    if (ticketError) throw ticketError;
+
+    const { error: otpError } = await supabase.rpc("otp_verify", {
+      payload: {
+        contact_number: ticket.complainant_contact_number,
+        otp_code: otp,
+      },
+    });
+
+    if (otpError) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid or expired OTP.",
+      });
+    }
+
+    const { error: acceptError } = await supabase.rpc("resolution_accept", {
+      payload: {
+        id: ticketId,
+        description: "Resolution confirmed by complainant via OTP.",
+      },
+    });
+
+    if (acceptError) throw acceptError;
+
+    return res.json({
+      success: true,
+    });
+  } catch (err) {
+    console.error(err);
+
+    return res.status(500).json({
+      success: false,
+      error: err.message,
+    });
+  }
+});
+
 /* ===========================
    Send SMS
 =========================== */
+
+app.post("/send-otp", (req, res) => {
+  const { phone, otp } = req.body;
+  console.log("[OTP] Creating job", { phone, otp });
+
+  const { job } = createOutboundSmsJob({
+    ticketId: null,
+    referenceNumber: null,
+    phone,
+    message: `Your Citizen Helpdesk OTP is ${otp}`,
+    status: "otp",
+    eventKey: `otp:${phone}:${otp}`,
+  });
+
+  console.log("[OTP] Created job", job);
+
+  res.json({
+    success: true,
+    jobId: job.id,
+  });
+});
 
 app.post("/send-sms", async (req, res) => {
   try {

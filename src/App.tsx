@@ -44,6 +44,14 @@ interface ManagedGateway {
   battery_level: number | null;
   is_charging: boolean | null;
   internet_available: boolean | null;
+  metadata: {
+    networkType?: string;
+    simProvider?: string;
+    androidVersion?: string;
+    appVersion?: string;
+    uptimeSeconds?: number;
+    signalStrength?: string;
+  } | null;
   local_queue_count: number;
   sent_this_hour: number;
   sent_today: number;
@@ -68,7 +76,19 @@ interface GatewayManagementResponse {
   globalSettings: GlobalSettings | null;
 }
 
+interface SmsBlacklistEntry {
+  id: string;
+  phone_number: string;
+  reason: string | null;
+  is_active: boolean;
+}
+
 function App() {
+
+  const [activePage, setActivePage] = useState<
+    "dashboard" | "gateways" | "activity" | "blacklist" | "settings"
+  >("dashboard");
+  
   const lastComplaintsJsonRef = useRef("");
   const lastGatewayJsonRef = useRef("");
   const lastManagementJsonRef = useRef("");
@@ -96,6 +116,10 @@ function App() {
 
   const [managementLoading, setManagementLoading] =
     useState(true);
+
+  const [blacklist, setBlacklist] = useState<SmsBlacklistEntry[]>([]);
+  const [blacklistNumber, setBlacklistNumber] = useState("");
+  const [blacklistReason, setBlacklistReason] = useState("");
 
   const [now, setNow] = useState(Date.now());
 
@@ -184,6 +208,74 @@ function App() {
     }
   };
 
+  const loadBlacklist = async () => {
+    try {
+      const response = await axios.get(
+        "http://localhost:3001/sms-blacklist"
+      );
+
+      setBlacklist(response.data);
+    } catch (error) {
+      console.error(error);
+    }
+  };
+
+  const addBlacklist = async () => {
+    if (!blacklistNumber.trim()) return;
+
+    try {
+      await axios.post(
+        "http://localhost:3001/sms-blacklist",
+        {
+          phone_number: blacklistNumber,
+          reason: blacklistReason,
+        }
+      );
+
+      alert("Blacklist entry saved successfully.");
+
+      setBlacklistNumber("");
+      setBlacklistReason("");
+
+      loadBlacklist();
+    } catch (error) {
+      console.error(error);
+      alert("Failed to save blacklist entry.");
+    }
+  };
+
+  const toggleBlacklist = async (
+    id: string,
+    isActive: boolean
+  ) => {
+    try {
+      await axios.patch(
+        `http://localhost:3001/sms-blacklist/${id}`,
+        {
+          is_active: !isActive,
+        }
+      );
+
+      loadBlacklist();
+    } catch (error) {
+      console.error(error);
+    }
+  };
+
+  const deleteBlacklist = async (id: string) => {
+    try {
+      await axios.delete(
+        `http://localhost:3001/sms-blacklist/${id}`
+      );
+      alert("Blacklist entry deleted successfully.");
+
+      loadBlacklist();
+    } catch (error) {
+      console.error(error);
+      alert("Failed to delete blacklist entry.");
+    }
+  };
+
   const approveGateway = async (id: number) => {
     try {
       await axios.post(
@@ -269,9 +361,13 @@ function App() {
   };
 
   useEffect(() => {
-    loadComplaints();
+    loadGatewayManagement();
+    loadBlacklist();
 
-    const interval = setInterval(loadComplaints, 3000);
+    const interval = setInterval(() => {
+      loadGatewayManagement();
+      loadBlacklist();
+    }, 10000);
 
     return () => clearInterval(interval);
   }, []);
@@ -280,6 +376,14 @@ function App() {
     loadGatewayStatus();
 
     const interval = setInterval(loadGatewayStatus, 3000);
+
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    loadComplaints();
+
+    const interval = setInterval(loadComplaints, 3000);
 
     return () => clearInterval(interval);
   }, []);
@@ -364,15 +468,120 @@ function App() {
 
   return (
     <div className="min-h-screen bg-gray-50 px-6 py-12">
-      <div className="mx-auto max-w-7xl">
-        <h1 className="mb-2 text-center text-5xl font-bold">
-          Citizen Helpdesk Dashboard
-        </h1>
+      <div className="mx-auto flex max-w-7xl gap-8">
+        <aside className="w-64 shrink-0 rounded-xl border border-gray-200 bg-white p-4 shadow-sm h-fit sticky top-6">
+          <h2 className="mb-4 text-lg font-semibold">
+            SMS Dashboard
+          </h2>
 
-        <p className="mb-10 text-center text-gray-500">
-          SMS Integration and Incoming Complaints
-        </p>
+          {[
+            ["dashboard", "Dashboard"],
+            ["gateways", "Gateways"],
+            ["activity", "SMS Activity"],
+            ["blacklist", "Blacklist"],
+            ["settings", "Settings"],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => setActivePage(key as any)}
+              className={`mb-2 w-full rounded-lg px-4 py-2 text-left ${
+                activePage === key
+                  ? "bg-blue-600 text-white"
+                  : "hover:bg-gray-100"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </aside>
 
+        <main className="flex-1">
+
+        {activePage === "dashboard" && (
+          <>
+           
+            <section className="mb-8">
+              <h2 className="mb-5 text-3xl font-bold">
+                Dashboard
+              </h2>
+
+              <div className="grid gap-6 md:grid-cols-4">
+                <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                  <p className="text-sm text-gray-500">Gateway Status</p>
+                  <p className="mt-2 text-2xl font-semibold">
+                    {gateway.status === "online" ? "🟢 Online" : "🔴 Offline"}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                  <p className="text-sm text-gray-500">Pending Queue</p>
+                  <p className="mt-2 text-2xl font-semibold">{gateway.queueCount}</p>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                  <p className="text-sm text-gray-500">SMS Received</p>
+                  <p className="mt-2 text-2xl font-semibold">{gateway.smsReceived}</p>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                  <p className="text-sm text-gray-500">Successful Uploads</p>
+                  <p className="mt-2 text-2xl font-semibold">{gateway.successfulUploads}</p>
+                  
+                </div>
+
+                <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                    <p className="text-sm text-gray-500">Failed Uploads</p>
+                    <p className="mt-2 text-2xl font-semibold">
+                      {gateway.failedUploads}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                    <p className="text-sm text-gray-500">Last Heartbeat</p>
+                    <p className="mt-2 font-semibold">
+                      {elapsedText()}
+                    </p>
+                  </div>
+              </div>
+            </section>
+
+            <section className="rounded-xl border border-gray-200 bg-white shadow-sm">
+              <div className="border-b px-6 py-4">
+                <h2 className="text-xl font-semibold">
+                  Recent SMS
+                </h2>
+              </div>
+
+              <table className="w-full">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-6 py-4 text-left">Source</th>
+                    <th className="px-6 py-4 text-left">Sender</th>
+                    <th className="px-6 py-4 text-left">Message</th>
+                    <th className="px-6 py-4 text-left">Time</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {complaints.slice(0, 10).map((item) => (
+                    <tr
+                      key={`${item.source}-${item.sender}-${item.time}`}
+                      className="border-t"
+                    >
+                      <td className="px-6 py-4">{item.source}</td>
+                      <td className="px-6 py-4">{item.sender}</td>
+                      <td className="px-6 py-4">{item.message}</td>
+                      <td className="px-6 py-4">{item.time}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          </>
+        )}
+        
+
+        {activePage === "gateways" && (
         <section className="mb-12">
           <div className="mb-5">
             <h2 className="text-3xl font-bold">
@@ -411,74 +620,7 @@ function App() {
             </div>
           ) : (
             <>
-              {management.globalSettings && (
-                <div className="mb-6 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-                  <h3 className="mb-4 text-xl font-semibold">
-                    Universal SMS Settings
-                  </h3>
-
-                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    <div>
-                      <p className="text-sm text-gray-500">
-                        Hourly Limit
-                      </p>
-
-                      <p className="text-2xl font-semibold">
-                        {
-                          management
-                            .globalSettings
-                            .max_messages_per_hour
-                        }
-                      </p>
-                    </div>
-
-                    <div>
-                      <p className="text-sm text-gray-500">
-                        Daily Limit
-                      </p>
-
-                      <p className="text-2xl font-semibold">
-                        {
-                          management
-                            .globalSettings
-                            .max_messages_per_day
-                        }
-                      </p>
-                    </div>
-
-                    <div>
-                      <p className="text-sm text-gray-500">
-                        Minimum Send Interval
-                      </p>
-
-                      <p className="text-2xl font-semibold">
-                        {
-                          management
-                            .globalSettings
-                            .min_send_interval_seconds
-                        }
-                        s
-                      </p>
-                    </div>
-
-                    <div>
-                      <p className="text-sm text-gray-500">
-                        Heartbeat Timeout
-                      </p>
-
-                      <p className="text-2xl font-semibold">
-                        {
-                          management
-                            .globalSettings
-                            .heartbeat_timeout_seconds
-                        }
-                        s
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
+              
               {management.gateways.length === 0 ? (
                 <div className="rounded-xl border border-gray-200 bg-white p-8 text-center text-gray-500 shadow-sm">
                   No SMS gateways are registered.
@@ -599,7 +741,8 @@ function App() {
                             </div>
                           </div>
 
-                          <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-4">
+                          <div className="grid gap-8 lg:grid-cols-2">
+                            
                             <div>
                               <p className="text-sm text-gray-500">
                                 Gateway Role
@@ -635,6 +778,18 @@ function App() {
 
                             <div>
                               <p className="text-sm text-gray-500">
+                                Local Queue
+                              </p>
+
+                              <p className="text-2xl font-semibold">
+                                {
+                                  managedGateway.local_queue_count
+                                }
+                              </p>
+                            </div>
+
+                            <div>
+                              <p className="text-sm text-gray-500">
                                 Device
                               </p>
 
@@ -646,12 +801,28 @@ function App() {
 
                             <div>
                               <p className="text-sm text-gray-500">
+                                Android Version
+                              </p>
+
+                              <p className="font-medium">
+                                {managedGateway.metadata?.androidVersion ?? "-"}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-sm text-gray-500">
                                 App Version
                               </p>
 
                               <p className="font-medium">
-                                {managedGateway.app_version ||
-                                  "-"}
+                                {managedGateway.metadata?.appVersion ?? "-"}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-sm text-gray-500">Gateway Uptime</p>
+                              <p className="font-medium">
+                                {managedGateway.metadata?.uptimeSeconds != null
+                                  ? `${Math.floor(managedGateway.metadata.uptimeSeconds / 3600)}h ${Math.floor((managedGateway.metadata.uptimeSeconds % 3600) / 60)}m`
+                                  : "-"}
                               </p>
                             </div>
 
@@ -673,27 +844,18 @@ function App() {
                               </p>
 
                               <p className="font-medium">
-                                {managedGateway.provider ||
-                                  "Not set"}
+                                {managedGateway.metadata?.simProvider ?? "Not set"}
                               </p>
                             </div>
-
                             <div>
-                              <p className="text-sm text-gray-500">
-                                SIM
-                              </p>
+                            <p className="text-sm text-gray-500">
+                              Signal Strength
+                            </p>
 
-                              <p className="font-medium">
-                                {managedGateway.sim_number_masked ||
-                                  "Not set"}
-                              </p>
-
-                              <p className="text-xs text-gray-500">
-                                {formatLabel(
-                                  managedGateway.sim_type
-                                )}
-                              </p>
-                            </div>
+                            <p className="font-medium">
+                              {managedGateway.metadata?.signalStrength ?? "Unknown"}
+                            </p>
+                          </div>
 
                             <div>
                               <p className="text-sm text-gray-500">
@@ -726,26 +888,20 @@ function App() {
                               </p>
 
                               <p className="font-medium">
-                                {managedGateway.internet_available ===
-                                true
+                                {managedGateway.internet_available === true
                                   ? "Available"
-                                  : managedGateway.internet_available ===
-                                      false
-                                    ? "Unavailable"
-                                    : "Unknown"}
-                              </p>
-                            </div>
-
-                            <div>
-                              <p className="text-sm text-gray-500">
-                                Local Queue
+                                  : managedGateway.internet_available === false
+                                  ? "Unavailable"
+                                  : "Unknown"}
                               </p>
 
-                              <p className="text-2xl font-semibold">
-                                {
-                                  managedGateway.local_queue_count
-                                }
+                              <p className="mt-2 text-xs text-gray-500">
+                                Connection Type
                               </p>
+
+                              <span className="mt-1 inline-flex items-center rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700">
+                                {managedGateway.metadata?.networkType ?? "Unknown"}
+                              </span>
                             </div>
 
                             <div>
@@ -781,6 +937,11 @@ function App() {
                                   : ""}
                               </p>
                             </div>
+
+                            
+                            
+
+                            
 
                             <div>
                               <p className="text-sm text-gray-500">
@@ -832,83 +993,15 @@ function App() {
                 </div>
               )}
             </>
-          )}
+            )}
         </section>
+        )}
 
+        {activePage === "activity" && (
         <section>
           <h2 className="mb-5 text-3xl font-bold">
             Current SMS Activity
           </h2>
-
-          <div className="mb-8 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-            <h3 className="mb-4 text-xl font-semibold">
-              SMS Gateway Status
-            </h3>
-
-            <div className="grid gap-4 md:grid-cols-4">
-              <div>
-                <p className="text-sm text-gray-500">
-                  Gateway
-                </p>
-
-                <p className="font-medium">
-                  {gateway.id}
-                </p>
-              </div>
-
-              <div>
-                <p className="text-sm text-gray-500">
-                  Status
-                </p>
-
-                <p
-                  className={`font-semibold ${
-                    gateway.status === "online"
-                      ? "text-green-600"
-                      : "text-red-600"
-                  }`}
-                >
-                  {gateway.status === "online"
-                    ? "Online"
-                    : "Offline"}
-                </p>
-              </div>
-
-              <div>
-                <p className="text-sm text-gray-500">
-                  Last Seen
-                </p>
-
-                <p className="font-medium">
-                  {gateway.lastHeartbeat
-                    ? new Date(
-                        gateway.lastHeartbeat
-                      ).toLocaleTimeString()
-                    : "-"}
-                </p>
-
-                <p className="mt-2 text-xs text-gray-500">
-                  {gateway.status === "online"
-                    ? `Updated ${elapsedText()}`
-                    : `Offline for ${elapsedText()}`}
-                </p>
-              </div>
-
-              <div>
-                <p className="text-sm text-gray-500">
-                  Pending Queue
-                </p>
-
-                <p className="text-2xl font-semibold">
-                  {gateway.queueCount}
-                </p>
-
-                <p className="text-xs text-gray-500">
-                  SMS
-                </p>
-              </div>
-            </div>
-          </div>
 
           <div className="mb-8 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
             <h3 className="mb-4 text-xl font-semibold">
@@ -1021,9 +1114,174 @@ function App() {
               </tbody>
             </table>
           </div>
-        </section>
-      </div>
+               </section>
+                )}
+
+                {activePage === "blacklist" && (
+                  <section>
+                    <h2 className="mb-5 text-3xl font-bold">
+                      SMS Blacklist
+                    </h2>
+
+                    <div className="mb-6 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                    <h3 className="mb-4 text-xl font-semibold">
+                      SMS Blacklist
+                    </h3>
+
+                    <div className="mb-4 grid gap-3 md:grid-cols-3">
+                      <input
+                        type="text"
+                        placeholder="Phone Number"
+                        value={blacklistNumber}
+                        onChange={(e) =>
+                          setBlacklistNumber(e.target.value)
+                        }
+                        className="rounded-md border border-gray-300 px-3 py-2"
+                      />
+
+                      <input
+                        type="text"
+                        placeholder="Reason"
+                        value={blacklistReason}
+                        onChange={(e) =>
+                          setBlacklistReason(e.target.value)
+                        }
+                        className="rounded-md border border-gray-300 px-3 py-2"
+                      />
+
+                      <button
+                        onClick={addBlacklist}
+                        className="rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700"
+                      >
+                        Add
+                      </button>
+                    </div>
+
+                    {blacklist.length === 0 ? (
+                      <p className="text-sm text-gray-500">
+                        No blacklisted numbers.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {blacklist.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="flex items-center justify-between rounded border p-3"
+                          >
+                            <div>
+                              <p className="font-medium">
+                                {entry.phone_number}
+                              </p>
+
+                              <p className="text-sm text-gray-500">
+                                {entry.reason || "-"}
+                              </p>
+                            </div>
+
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() =>
+                                  toggleBlacklist(
+                                    entry.id,
+                                    entry.is_active
+                                  )
+                                }
+                                className="rounded bg-yellow-600 px-3 py-1 text-white"
+                              >
+                                {entry.is_active
+                                  ? "Disable"
+                                  : "Enable"}
+                              </button>
+
+                              <button
+                                onClick={() => {
+                                  if (window.confirm("Delete this blacklist entry?")) {
+                                    deleteBlacklist(entry.id);
+                                  }
+                                }}
+                                className="rounded bg-red-600 px-3 py-1 text-white"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  </section>
+                )}
+
+                {activePage === "settings" && (
+                  <section>
+                    <h2 className="mb-5 text-3xl font-bold">
+                      SMS Settings
+                    </h2>
+
+                    <div className="mb-6 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+                    <h3 className="mb-4 text-xl font-semibold">
+                      Universal SMS Settings
+                    </h3>
+
+                    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                      <div>
+                        <p className="text-sm text-gray-500">
+                          Hourly Limit
+                        </p>
+
+                        <p className="text-2xl font-semibold">
+                          {
+                            management.globalSettings?.max_messages_per_hour
+ 
+                          }
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="text-sm text-gray-500">
+                          Daily Limit
+                        </p>
+
+                        <p className="text-2xl font-semibold">
+                          {
+                            management.globalSettings?.max_messages_per_day                         
+                          }
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="text-sm text-gray-500">
+                          Minimum Send Interval
+                        </p>
+
+                        <p className="text-2xl font-semibold">
+                          {
+                            management.globalSettings?.min_send_interval_seconds
+                          }
+                          s
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="text-sm text-gray-500">
+                          Heartbeat Timeout
+                        </p>
+
+                        <p className="text-2xl font-semibold">
+                          {
+                            management.globalSettings?.heartbeat_timeout_seconds
+                          }
+                          s
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  </section>
+                )}
+
+                </main>
     </div>
+  </div>
   );
 }
 
